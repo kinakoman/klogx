@@ -1,9 +1,7 @@
 package klogx
 
 import (
-	"fmt"
 	"os"
-	"path/filepath"
 	"time"
 
 	"go.uber.org/zap"
@@ -11,167 +9,205 @@ import (
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
+// Logger is a wrapper around zap.Logger that provides additional functionality.
 type Logger struct {
-	logger *zap.Logger
+	l *zap.Logger
 }
 
-type LoggerConfig struct {
-	Filename   string
-	MaxSize    int
-	MaxBackups int
-	MaxAge     int
-	Compress   bool
+// Option is a function that configures a Logger.
+type Option interface {
+	apply(*Logger)
 }
 
-// custom logger encoder
-func newSimpleEncoder() zapcore.Encoder {
-	return zapcore.NewConsoleEncoder(zapcore.EncoderConfig{
-		TimeKey:    "T",
-		LevelKey:   "L",
-		MessageKey: "M",
-		CallerKey:  "C",
+type optionFunc func(*Logger)
+
+func (f optionFunc) apply(log *Logger) {
+	f(log)
+}
+
+// WithFields adds fields to the Logger.
+func WithFields(fields ...string) Option {
+	return optionFunc(func(log *Logger) {
+		l := log.l
+		for _, field := range fields {
+			l = l.Named(field)
+		}
+		log.l = l
+	})
+}
+
+// WithRotation configures log rotation for the Logger.
+func WithRotation(
+	filename string,
+	maxSize, maxBackups, maxAge int,
+	compress bool,
+) Option {
+	return optionFunc(func(log *Logger) {
+		rotator := &lumberjack.Logger{
+			Filename:   filename,
+			MaxSize:    maxSize,
+			MaxBackups: maxBackups,
+			MaxAge:     maxAge,
+			Compress:   compress,
+		}
+
+		fileCore := newCores(zapcore.AddSync(rotator))
+
+		log.l = log.l.WithOptions(
+			zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+				return zapcore.NewTee(core, fileCore)
+			}),
+		)
+	})
+}
+
+func newCores(ws zapcore.WriteSyncer) zapcore.Core {
+	debugOnly := zap.LevelEnablerFunc(func(level zapcore.Level) bool {
+		return level == zapcore.DebugLevel
+	})
+
+	debugCore := zapcore.NewCore(
+		newSimpleEncoder(true),
+		ws,
+		debugOnly,
+	)
+
+	normalCore := zapcore.NewCore(
+		newSimpleEncoder(false),
+		ws,
+		zapcore.InfoLevel,
+	)
+
+	return zapcore.NewTee(debugCore, normalCore)
+}
+
+func newDefaultLogger() (*Logger, error) {
+	consoleSync := zapcore.Lock(os.Stdout)
+
+	core := newCores(consoleSync)
+
+	zapLogger := zap.New(
+		core,
+		zap.AddCaller(),
+		zap.AddCallerSkip(1),
+		zap.AddStacktrace(zap.DebugLevel),
+	)
+
+	return &Logger{l: zapLogger}, nil
+}
+
+// // custom logger encoder
+func newSimpleEncoder(debug bool) zapcore.Encoder {
+	config := zapcore.EncoderConfig{
+		TimeKey:    "time",
+		LevelKey:   "level",
+		MessageKey: "message",
+		CallerKey:  "caller",
+		NameKey:    "name",
+
 		EncodeTime: func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
 			enc.AppendString(t.Format("2006-01-02 15:04:05"))
 		},
+
 		EncodeLevel: func(level zapcore.Level, enc zapcore.PrimitiveArrayEncoder) {
 			switch level {
+			case zapcore.DebugLevel:
+				enc.AppendString("[DEBUG]")
 			case zapcore.InfoLevel:
 				enc.AppendString("[INFO]")
-			case zapcore.ErrorLevel:
-				enc.AppendString("[ERROR]")
 			case zapcore.WarnLevel:
 				enc.AppendString("[WARN]")
+			case zapcore.ErrorLevel:
+				enc.AppendString("[ERROR]")
+			case zapcore.DPanicLevel:
+				enc.AppendString("[DPANIC]")
+			case zapcore.PanicLevel:
+				enc.AppendString("[PANIC]")
+			case zapcore.FatalLevel:
+				enc.AppendString("[FATAL]")
 			default:
 				enc.AppendString("[" + level.String() + "]")
 			}
 		},
-		EncodeCaller: zapcore.ShortCallerEncoder, // e.g. logger/logger.go:52
-	})
-}
 
-// New logger instance
-func NewLogger(args ...interface{}) (*Logger, error) {
-	var s string
-	var config LoggerConfig
-	var hasS, hasConfig bool
-
-	for _, arg := range args {
-		switch v := arg.(type) {
-		case string:
-			s = v
-			hasS = true
-		case LoggerConfig:
-			config = v
-			hasConfig = true
-		default:
-			fmt.Printf("未知の型: %T\n", v)
-		}
+		EncodeName: func(name string, enc zapcore.PrimitiveArrayEncoder) {
+			enc.AppendString("[" + name + "]")
+		},
+		EncodeCaller: zapcore.ShortCallerEncoder,
 	}
 
-	switch {
-	case hasS:
-		return newLogger(s)
-	case !hasS && hasConfig:
-		return newLoggerWithLumberjack(config)
-	case hasS && hasConfig:
-		// configが指定されている場合は、configを使用してログファイルを設定
-		return newLoggerWithLumberjack(config)
+	if debug {
+		config.EncodeCaller = zapcore.FullCallerEncoder
+		config.FunctionKey = "function"
+		config.StacktraceKey = "stacktrace"
 	}
 
-	return newLogger()
+	return zapcore.NewConsoleEncoder(config)
 }
 
-// LoggerConfig defines the configuration for the logger with lumberjack rotation.
-func newLoggerWithLumberjack(config LoggerConfig) (*Logger, error) {
-	encoder := newSimpleEncoder()
-
-	if config.Filename == "" {
-		return nil, fmt.Errorf("filename must be specified in LoggerConfig")
+// New creates a new Logger with the provided options.
+//
+// Without any options, the log format will be console as down below:
+//
+// 2023-01-01 12:00:00 [INFO] main/main.go:10 [main] This is an info message
+//
+// 2023-01-01 12:00:00 [DEBUG] main/main.go:11 [main] This is a debug message
+//
+// 2023-01-01 12:00:00 [ERROR] /home/user/project/main.go:12 [main] This is an error message
+func New(options ...Option) (*Logger, error) {
+	l, err := newDefaultLogger()
+	if err != nil {
+		return nil, err
+	}
+	for _, opt := range options {
+		opt.apply(l)
 	}
 
-	if config.MaxSize <= 0 {
-		config.MaxSize = 1 // default value: 1 MB
-	}
-
-	if config.MaxBackups <= 0 {
-		config.MaxBackups = 1 // default value: 1 backup
-	}
-
-	// lumberjack ローテーション設定
-	rotator := &lumberjack.Logger{
-		Filename:   config.Filename,   // e.g. "logs/app.log"
-		MaxSize:    config.MaxSize,    // Max size in MB
-		MaxBackups: config.MaxBackups, // Max number of old log files to keep
-		MaxAge:     config.MaxAge,     // Max age in days
-		Compress:   config.Compress,   // compress old log files
-	}
-
-	// console output
-	consoleSync := zapcore.Lock(os.Stdout)
-	consoleCore := zapcore.NewCore(encoder, consoleSync, zapcore.InfoLevel)
-
-	// file output with rotation
-	fileSync := zapcore.AddSync(rotator)
-	fileCore := zapcore.NewCore(encoder, fileSync, zapcore.InfoLevel)
-
-	// combine cores with Tee
-	core := zapcore.NewTee(consoleCore, fileCore)
-	// initialize zap logger with caller info (skip 2 levels)
-	zapLogger := zap.New(core, zap.AddCaller(), zap.AddCallerSkip(2))
-
-	return &Logger{logger: zapLogger}, nil
+	return l, nil
 }
 
-// newLogger creates a Logger that logs to console and optionally to a specified file.
-// If paths are provided, the first path is used as the log file path.
-func newLogger(paths ...string) (*Logger, error) {
-
-	encoder := newSimpleEncoder()
-
-	consoleSync := zapcore.Lock(os.Stdout)
-
-	var cores []zapcore.Core
-
-	// If a log file path is provided, set up file logging
-	if len(paths) > 0 && paths[0] != "" {
-		path := paths[0]
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return nil, fmt.Errorf("failed to create log directory: %w", err)
-		}
-		file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open log file: %w", err)
-		}
-		fileSync := zapcore.AddSync(file)
-		cores = append(cores, zapcore.NewCore(encoder, fileSync, zapcore.InfoLevel))
-	}
-
-	cores = append(cores, zapcore.NewCore(encoder, consoleSync, zapcore.InfoLevel))
-
-	core := zapcore.NewTee(cores...)
-
-	// initialize zap logger with caller info (skip 2 levels)
-	zapLogger := zap.New(core, zap.AddCaller(), zap.AddCallerSkip(2))
-
-	return &Logger{logger: zapLogger}, nil
-}
-
-// Info logs an info message.
-func (l *Logger) Info(msg string) {
-	l.logger.Info(msg)
-}
-
-// Error logs an error message.
-func (l *Logger) Error(msg string) {
-	l.logger.Error(msg)
-}
-
-// Warn logs a warning message.
-func (l *Logger) Warn(msg string) {
-	l.logger.Warn(msg)
-}
-
-// Debug logs a debug message.
+// Debug logs a message at DebugLevel.
+//
+// Debug-level logs are including detailed information, such as full-caller information, function name, and line number. These logs are typically used for debugging purposes and may contain sensitive information. Debug-level logs are usually disabled in production environments to reduce log volume and improve performance.
 func (l *Logger) Debug(msg string) {
-	l.logger.Debug(msg)
+	l.l.Debug(msg)
+}
+
+// Info logs a message at InfoLevel. The message includes any fields passed at the log site, as well as any fields accumulated on the logger.
+func (l *Logger) Info(msg string) {
+	l.l.Info(msg)
+}
+
+// Warn logs a message at WarnLevel. The message includes any fields passed at the log site, as well as any fields accumulated on the logger.
+func (l *Logger) Warn(msg string) {
+	l.l.Warn(msg)
+}
+
+// Error logs a message at ErrorLevel. The message includes any fields passed at the log site, as well as any fields accumulated on the logger.
+func (l *Logger) Error(msg string) {
+	l.l.Error(msg)
+}
+
+// DPanic logs a message at DPanicLevel. The message includes any fields passed at the log site, as well as any fields accumulated on the logger.
+func (l *Logger) DPanic(msg string) {
+	l.l.DPanic(msg)
+}
+
+// Panic logs a message at PanicLevel. The message includes any fields passed at the log site, as well as any fields accumulated on the logger.
+func (l *Logger) Panic(msg string) {
+	l.l.Panic(msg)
+}
+
+// Fatal logs a message at FatalLevel. The message includes any fields passed at the log site, as well as any fields accumulated on the logger. The logger then calls os.Exit(1).
+func (l *Logger) Fatal(msg string) {
+	l.l.Fatal(msg)
+}
+
+// AddFields returns a new Logger with the provided fields added to the existing fields.
+func (l *Logger) AddFields(fields ...string) *Logger {
+	l2 := l.l
+	for _, field := range fields {
+		l2 = l2.Named(field)
+	}
+	return &Logger{l: l2}
 }
