@@ -19,7 +19,7 @@ It provides a simple logging API with console output by default, optional file r
 ## Installing
 
 ```bash
-go get github.com/kinakoman/klogx@latest
+go get github.com/kinakoman/klogx/v2@latest
 ```
 
 ## Usage

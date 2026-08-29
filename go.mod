@@ -1,4 +1,4 @@
-module github.com/kinakoman/klogx
+module github.com/kinakoman/klogx/v2
 
 go 1.22.1
 
