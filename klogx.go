@@ -25,6 +25,12 @@ func (f optionFunc) apply(log *Logger) {
 	f(log)
 }
 
+func WithCallerSkip(skip int) Option {
+	return optionFunc(func(log *Logger) {
+		log.l = log.l.WithOptions(zap.AddCallerSkip(skip))
+	})
+}
+
 // WithFields adds fields to the Logger.
 func WithFields(fields ...string) Option {
 	return optionFunc(func(log *Logger) {
