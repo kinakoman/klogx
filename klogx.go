@@ -237,5 +237,5 @@ func (l *Logger) AddFields(fields ...string) *Logger {
 	for _, field := range fields {
 		l2 = l2.Named(field)
 	}
-	return &Logger{l: l2, filename: l.filename, isCompressed: l.isCompressed}
+	return &Logger{l: l2, filename: l.filename, isCompressed: l.isCompressed, mu: l.mu}
 }
