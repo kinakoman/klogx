@@ -1,7 +1,9 @@
 package klogx
 
 import (
+	"io"
 	"os"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -11,7 +13,10 @@ import (
 
 // Logger is a wrapper around zap.Logger that provides additional functionality.
 type Logger struct {
-	l *zap.Logger
+	l            *zap.Logger
+	filename     string
+	isCompressed bool
+	mu           *sync.Mutex
 }
 
 // Option is a function that configures a Logger.
@@ -42,6 +47,17 @@ func WithFields(fields ...string) Option {
 	})
 }
 
+type lockedWriter struct {
+	writer io.Writer
+	mu     *sync.Mutex
+}
+
+func (lw *lockedWriter) Write(p []byte) (n int, err error) {
+	lw.mu.Lock()
+	defer lw.mu.Unlock()
+	return lw.writer.Write(p)
+}
+
 // WithRotation configures log rotation for the Logger.
 func WithRotation(
 	filename string,
@@ -56,8 +72,14 @@ func WithRotation(
 			MaxAge:     maxAge,
 			Compress:   compress,
 		}
+		log.filename = filename
+		log.isCompressed = compress
+		log.mu = &sync.Mutex{}
 
-		fileCore := newCores(zapcore.AddSync(rotator))
+		fileCore := newCores(zapcore.AddSync(&lockedWriter{
+			writer: rotator,
+			mu:     log.mu,
+		}))
 
 		log.l = log.l.WithOptions(
 			zap.WrapCore(func(core zapcore.Core) zapcore.Core {
@@ -215,5 +237,5 @@ func (l *Logger) AddFields(fields ...string) *Logger {
 	for _, field := range fields {
 		l2 = l2.Named(field)
 	}
-	return &Logger{l: l2}
+	return &Logger{l: l2, filename: l.filename, isCompressed: l.isCompressed}
 }
